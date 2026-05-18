@@ -213,10 +213,132 @@ def extract_row_value(summary_df: pd.DataFrame, row_index: Optional[int]) -> Any
     return None
 
 
-def ensure_expected_columns(df: pd.DataFrame, expected_columns: List[str]) -> None:
-    missing = [col for col in expected_columns if col not in df.columns]
+def standardize_column_names(df: pd.DataFrame) -> pd.DataFrame:
+    """Standardize common GL column variations to the names expected by the normalizer."""
+    result = df.copy()
+    result.columns = [str(col).strip() for col in result.columns]
+
+    alias_map = {
+        # Date columns
+        "Date": "Transaction Date",
+        "DATE": "Transaction Date",
+        "Trans Date": "Transaction Date",
+        "TRANS DATE": "Transaction Date",
+        "Txn Date": "Transaction Date",
+        "TXN DATE": "Transaction Date",
+        "Entry Date": "Transaction Date",
+        "ENTRY DATE": "Transaction Date",
+        "Posted Date": "Posting Date",
+        "POSTED DATE": "Posting Date",
+        "Post Date": "Posting Date",
+        "POST DATE": "Posting Date",
+        "Posting Dt": "Posting Date",
+        "POSTING DT": "Posting Date",
+        "Value Dt": "Value Date",
+        "VALUE DT": "Value Date",
+
+        # Description columns
+        "Narration": "Description",
+        "NARRATION": "Description",
+        "Details": "Description",
+        "DETAILS": "Description",
+        "Transaction Description": "Description",
+        "TRANSACTION DESCRIPTION": "Description",
+
+        # INST / reference columns
+        "INST_CODE": "Inst Code",
+        "INST CODE": "Inst Code",
+        "Institution Code": "Inst Code",
+        "INSTITUTION CODE": "Inst Code",
+        "Reference": "Inst Code",
+        "REFERENCE": "Inst Code",
+        "Ref": "Inst Code",
+        "REF": "Inst Code",
+        "RRN": "Inst Code",
+
+        # Type columns
+        "Dr/Cr": "Type",
+        "DR/CR": "Type",
+        "Debit Credit": "Type",
+        "DEBIT CREDIT": "Type",
+        "Transaction Type": "Type",
+        "TRANSACTION TYPE": "Type",
+
+        # Amount columns
+        "Debit": "Withdrawals",
+        "DEBIT": "Withdrawals",
+        "Withdrawal": "Withdrawals",
+        "WITHDRAWAL": "Withdrawals",
+        "Dr Amount": "Withdrawals",
+        "DR AMOUNT": "Withdrawals",
+        "Credit": "Deposits",
+        "CREDIT": "Deposits",
+        "Deposit": "Deposits",
+        "DEPOSIT": "Deposits",
+        "Cr Amount": "Deposits",
+        "CR AMOUNT": "Deposits",
+        "Running Balance": "Balance",
+        "RUNNING BALANCE": "Balance",
+    }
+
+    # Case-insensitive alias matching while preserving original dataframe values.
+    lower_lookup = {str(col).strip().lower(): col for col in result.columns}
+    for alias, standard in alias_map.items():
+        source_col = lower_lookup.get(alias.lower())
+        if source_col is not None and standard not in result.columns:
+            result[standard] = result[source_col]
+
+    # If one date exists, use it as backup for missing date fields.
+    available_date_cols = [
+        col for col in ["Transaction Date", "Posting Date", "Value Date"] if col in result.columns
+    ]
+    if available_date_cols:
+        first_date_col = available_date_cols[0]
+        for required_date_col in ["Transaction Date", "Posting Date", "Value Date"]:
+            if required_date_col not in result.columns:
+                result[required_date_col] = result[first_date_col]
+
+    # Optional metadata fields may be missing in some bank exports. Add safe blanks.
+    optional_blank_columns = [
+        "Trn Ref No",
+        "External Reference Number",
+        "Module",
+        "User Id",
+        "Authoriser",
+    ]
+    for col in optional_blank_columns:
+        if col not in result.columns:
+            result[col] = ""
+
+    # If Type is missing, derive it from debit/credit amount presence.
+    if "Type" not in result.columns:
+        result["Type"] = np.where(
+            pd.to_numeric(result.get("Withdrawals", 0), errors="coerce").fillna(0) != 0,
+            "DR",
+            np.where(
+                pd.to_numeric(result.get("Deposits", 0), errors="coerce").fillna(0) != 0,
+                "CR",
+                "",
+            ),
+        )
+
+    return result
+
+
+def ensure_expected_columns(df: pd.DataFrame, expected_columns: List[str]) -> pd.DataFrame:
+    """Return dataframe with required columns, using aliases and safe defaults where possible."""
+    result = standardize_column_names(df)
+
+    missing = [col for col in expected_columns if col not in result.columns]
     if missing:
-        raise ValueError("Missing expected columns in transaction table: " + ", ".join(missing))
+        raise ValueError(
+            "Missing expected columns in transaction table: "
+            + ", ".join(missing)
+            + ". Available columns: "
+            + ", ".join(map(str, result.columns.tolist()))
+        )
+
+    return result
 
 
 def extract_summary_section(file_path: str | Path, sheet_name: str, nrows: int = 9) -> Dict[str, Any]:
@@ -257,7 +379,7 @@ def read_transaction_table(file_path: str | Path, sheet_name: str, header_row: i
         dtype={"Inst Code": str, "Type": str},
     )
     df = df.loc[:, ~df.columns.astype(str).str.contains(r"^Unnamed", na=False)]
-    ensure_expected_columns(df, EXPECTED_COLUMNS)
+    df = ensure_expected_columns(df, EXPECTED_COLUMNS)
     return df[EXPECTED_COLUMNS].copy()
 
 
